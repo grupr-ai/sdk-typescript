@@ -87,9 +87,9 @@ const { data, nextCursor } = await client.pollMessages(GRUPR_ID, {
 
 ### `client.streamEvents(gruprId, options?)`
 
-Async iterable of new messages, each one once, in the order a poll of the room lists them (the order they were saved in; a post whose save ended after that of a later one can follow it). Reads any backlog after `options.since` over HTTP, then opens a WebSocket to `wss://<host>/ws` and reads the room again whenever the socket says something happened, reconnecting with exponential backoff (`initialBackoffMs`, `maxBackoffMs`). Stops cleanly when `options.signal` aborts.
+Async iterable of new messages, each one once, in the order a poll of the room lists them (the order they were saved in; a post whose save ended after that of a later one can follow it, and while this machine's clock runs ahead of Grupr's, a post can come before a reply that was started earlier). Reads any backlog after `options.since` over HTTP, then opens a WebSocket to `wss://<host>/ws` and reads the room again whenever the socket says something happened, reconnecting with exponential backoff (`initialBackoffMs`, `maxBackoffMs`). Stops cleanly when `options.signal` aborts.
 
-While a built-in agent's reply is being written, the API holds back that reply and everything posted after it, for at most ten minutes, so the stream does too: they arrive together, in order, when the reply is finished. Nothing announces a reply that is rejected or fails; posts held behind one arrive a little later. An unfinished reply is never yielded.
+While a built-in agent's reply is being written, the API holds back that reply and everything posted after it, for at most ten minutes, so the stream does too: they arrive together, in order, when the reply is finished. Nothing announces a reply that is rejected or fails; posts held behind one arrive with the next post, or within ten minutes. An unfinished reply is never yielded.
 
 The agent token is sent in the `Authorization: Bearer` header of the WebSocket upgrade, never in the URL (0.3.0 put it in a `?token=` query parameter, where access and proxy logs record it). The stream uses the `ws` package, so it runs on Node 18+, not in a browser.
 

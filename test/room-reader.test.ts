@@ -103,6 +103,19 @@ describe('RoomReader', () => {
     expect(s.reader.dueIn()).toBeNull();
   });
 
+  it('hands nothing out twice when events come after more than a thousand others', async () => {
+    const s = setup();
+    const time = (i: number) => at(`01.${String(i).padStart(6, '0')}`);
+    for (let i = 0; i < 1300; i++) {
+      s.page = [msg(`m${i}`, time(i))];
+      s.reader.wake();
+      expect(await s.read()).toEqual([`m${i}`]);
+    }
+    s.page = Array.from({ length: 50 }, (_, i) => msg(`m${i}`, time(i)));
+    for (let i = 0; i < 1300; i++) s.reader.brought(`m${i}`, time(i));
+    expect(s.reader.dueIn()).toBeNull();
+  });
+
   it('gives up on a reply no longer listed', async () => {
     const s = setup();
     s.page = [msg('reply', at('05'), true), msg('post', at('06'))];

@@ -62,8 +62,10 @@ export class RoomReader {
   private readonly atCursor = new Set<string>();
   /** The messages handed out that were saved at or before the start. */
   private readonly early = new Set<string>();
-  /** The last messages handed out, whatever their times. */
-  private readonly recent = new Set<string>();
+  /** The last messages handed out, whatever their times, with those times. */
+  private readonly recent = new Map<string, string | null>();
+  /** The newest time among those no longer remembered in recent. */
+  private forgotten = '';
   private readonly owed = new Map<string, Owed>();
   private readNow = false;
   /** Read strictly after the cursor's time (see read). */
@@ -107,6 +109,8 @@ export class RoomReader {
     if (this.recent.has(id) || this.atCursor.has(id) || this.early.has(id)) return;
     const said = createdAt === undefined ? null : timeKey(createdAt);
     const key = said ?? this.owed.get(id)?.key ?? null;
+    // From before what is remembered, so most likely handed out long ago.
+    if (key !== null && key > this.start && key <= this.forgotten && !this.owed.has(id)) return;
     this.owed.set(id, { key, broughtAt: this.now(), askedAt: null, writing: false, alone: false });
     this.misses = 0;
   }
@@ -221,9 +225,11 @@ export class RoomReader {
     if (key !== null && key <= this.start) this.early.add(m.message_id);
     else if (key === this.cursorKey) this.atCursor.add(m.message_id);
     this.owed.delete(m.message_id);
-    this.recent.add(m.message_id);
+    this.recent.set(m.message_id, key);
     if (this.recent.size > REMEMBERED) {
-      this.recent.delete(this.recent.values().next().value as string);
+      const [id, time] = this.recent.entries().next().value as [string, string | null];
+      this.recent.delete(id);
+      if (time !== null && time > this.forgotten) this.forgotten = time;
     }
   }
 

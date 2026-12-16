@@ -248,7 +248,7 @@ export class GruprClient {
    * reply and everything posted after it, for at most ten minutes, so the
    * stream does too: they arrive together, in order, when the reply is
    * finished. Nothing announces a reply that is rejected or fails; posts held
-   * behind one arrive a little later.
+   * behind one arrive with the next post, or within ten minutes.
    */
   async *streamEvents(
     gruprId: string,
@@ -499,14 +499,13 @@ async function throwHttpError(res: Response): Promise<never> {
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (signal) {
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
   });
 }
