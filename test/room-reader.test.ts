@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../src';
-import { OWED_FOR_MS, RoomReader, justBefore, timeKey } from '../src/room-reader';
+import { CHECKS_AFTER_JOIN_MS, OWED_FOR_MS, RoomReader, justBefore, timeKey } from '../src/room-reader';
 
 const at = (s: string) => `2026-12-16T12:00:${s}Z`;
-const msg = (id: string, created_at: string) => ({ message_id: id, created_at }) as Message;
+const msg = (id: string, created_at: string, is_streaming = false) =>
+  ({ message_id: id, created_at, is_streaming }) as Message;
 
 /** A reader on a clock the test moves, over a room that answers `page`. */
 function setup() {
@@ -65,16 +66,66 @@ describe('RoomReader', () => {
     expect(s.reader.dueIn()).toBe(2000);
   });
 
-  it('stops asking for a message the room has moved past', async () => {
+  it('asks once, at its own time, for a message the room has moved past', async () => {
     const s = setup();
     s.reader.brought('hidden', at('05'));
     await s.read();
     s.page = [msg('next', at('06'))];
     s.reader.brought('next', at('06'));
     expect(await s.read()).toEqual(['next']);
+    expect(s.reader.dueIn()).toBe(0);
+    expect(await s.read()).toEqual([]);
+    expect(s.reader.dueIn()).toBeNull();
+
+    // Its save began before that of `next`, and ended after it.
+    s.page = [msg('late', at('05.5')), msg('next', at('06'))];
+    s.reader.brought('late', at('05.5'));
+    expect(await s.read()).toEqual(['late']);
     expect(s.reader.dueIn()).toBeNull();
     s.reader.brought('late', at('05.5'));
     expect(s.reader.dueIn()).toBeNull();
+  });
+
+  it('never hands out a reply the API says is still being written, and does once it is finished', async () => {
+    const s = setup();
+    s.page = [msg('reply', at('05'), true), msg('post', at('06'))];
+    s.reader.brought('post', at('06'));
+    expect(await s.read()).toEqual(['post']);
+    for (let i = 0; i < 100; i++) {
+      s.clock += s.reader.dueIn()!;
+      expect(await s.read()).toEqual([]);
+    }
+    expect(s.clock).toBeGreaterThan(OWED_FOR_MS); // owed for as long as it is being written
+    s.page = [msg('reply', at('05')), msg('post', at('06'))];
+    s.reader.brought('reply', undefined); // an event that gives no time
+    expect(s.reader.dueIn()).toBe(0);
+    expect(await s.read()).toEqual(['reply']);
+    expect(s.reader.dueIn()).toBeNull();
+  });
+
+  it('gives up on a reply no longer listed', async () => {
+    const s = setup();
+    s.page = [msg('reply', at('05'), true), msg('post', at('06'))];
+    s.reader.brought('post', at('06'));
+    await s.read();
+    s.page = [msg('post', at('06'))];
+    s.clock += s.reader.dueIn()!;
+    expect(await s.read()).toEqual([]);
+    expect(s.reader.dueIn()).toBeNull();
+  });
+
+  it('reads again three times after a join, whatever the socket says', async () => {
+    const s = setup();
+    s.reader.joined();
+    expect(s.reader.dueIn()).toBe(0);
+    await s.read();
+    const reads: number[] = [];
+    for (let due = s.reader.dueIn(); due !== null; due = s.reader.dueIn()) {
+      s.clock += due;
+      reads.push(s.clock);
+      await s.read();
+    }
+    expect(reads).toEqual(CHECKS_AFTER_JOIN_MS);
   });
 
   it('owes nothing for an event that follows the message itself, whatever time it gives', async () => {

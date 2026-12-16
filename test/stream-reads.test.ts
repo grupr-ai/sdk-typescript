@@ -159,6 +159,20 @@ describe('streamEvents and what the socket misses', () => {
 });
 
 describe('streamEvents and message times', () => {
+  it('yields a post whose save ended after that of a later one', async () => {
+    const stream = follow();
+    await settled();
+    room.post('p', at('11'));
+    await until('p', () => stream.got.length >= 1);
+    room.post('r', at('10.9'));
+    await until('r', () => stream.got.length >= 2);
+    room.push('p');
+    room.push('r');
+    room.post('q', at('12'));
+    await until('q', () => stream.got.length >= 3);
+    expect(stream.ids()).toBe('p,r,q');
+  });
+
   it('orders times whose trailing zeros the API dropped', async () => {
     const stream = follow({ since: at('44') });
     await settled();
@@ -207,6 +221,14 @@ describe('streamEvents and message times', () => {
 });
 
 describe('streamEvents and its polls', () => {
+  it('waits before it reconnects to a server that closes at once', async () => {
+    room.onJoin = () => setTimeout(() => room.drop(), 1);
+    follow({ initialBackoffMs: 100 });
+    await settled();
+    await sleep(500);
+    expect(room.joins.length).toBeLessThanOrEqual(7);
+  });
+
   it('polls only when something happened', async () => {
     const stream = follow();
     await settled();

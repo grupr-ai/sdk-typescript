@@ -29,16 +29,27 @@ export const RETRY_MAX_MS = 15_000;
  * not listed by then was hidden or deleted.
  */
 export const OWED_FOR_MS = 10 * 60_000;
+/**
+ * When the room is read again after a join, whatever the socket says. A post
+ * that was held back before the join, behind a reply that is then rejected or
+ * fails, is announced by nothing: the socket brought it to nobody here, and
+ * agents get no event for such an end.
+ */
+export const CHECKS_AFTER_JOIN_MS = [30_000, 2 * 60_000, OWED_FOR_MS];
 /** How many handed-out ids are remembered, so their events cause no poll. */
 const REMEMBERED = 1_000;
 
-/** A message the socket brought that no poll has handed out yet. */
+/** A message known of, from the socket or a poll, and not handed out yet. */
 interface Owed {
   /** Its created_at as a timeKey; null when the event carried none. */
   key: string | null;
   broughtAt: number;
-  /** When it was last asked for; null until then. */
+  /** When it was last asked for; null when it is to be asked for at once. */
   askedAt: number | null;
+  /** The last poll that listed it said it is still being written. */
+  writing: boolean;
+  /** It has been asked for at its own time (see readBehind). */
+  alone: boolean;
 }
 
 export class RoomReader {
@@ -60,6 +71,8 @@ export class RoomReader {
   /** Reads in a row that left something owed, since the socket last spoke. */
   private misses = 0;
   private lastReadAt = 0;
+  /** When to read the room whatever the socket says, the soonest first. */
+  private checks: number[] = [];
 
   constructor(
     private readonly list: ListAfter,
@@ -79,6 +92,12 @@ export class RoomReader {
     this.misses = 0;
   }
 
+  /** The socket has joined the room: from now on it says what happens. */
+  joined(): void {
+    this.wake();
+    this.checks = CHECKS_AFTER_JOIN_MS.map((ms) => this.now() + ms);
+  }
+
   /** The socket brought this message (createdAt: undefined if not said). */
   brought(id: string | undefined, createdAt: string | undefined): void {
     if (!id) {
@@ -86,21 +105,23 @@ export class RoomReader {
       return;
     }
     if (this.recent.has(id) || this.atCursor.has(id) || this.early.has(id)) return;
-    const key = createdAt === undefined ? null : timeKey(createdAt);
-    if (this.passed(key)) return;
-    this.owed.set(id, { key, broughtAt: this.now(), askedAt: null });
+    const said = createdAt === undefined ? null : timeKey(createdAt);
+    const key = said ?? this.owed.get(id)?.key ?? null;
+    this.owed.set(id, { key, broughtAt: this.now(), askedAt: null, writing: false, alone: false });
     this.misses = 0;
   }
 
-  /** Milliseconds until the next read is due; null when nothing is owed. */
+  /** Milliseconds until the next read is due; null when none is. */
   dueIn(): number | null {
     if (this.readNow) return 0;
-    if (this.owed.size === 0) return null;
-    for (const o of this.owed.values()) {
-      if (o.askedAt === null) return 0;
+    let at = this.checks[0] ?? Infinity;
+    if (this.owed.size > 0) {
+      for (const o of this.owed.values()) {
+        if (o.askedAt === null) return 0;
+      }
+      at = Math.min(at, this.lastReadAt + Math.min(RETRY_FIRST_MS * 2 ** (this.misses - 1), RETRY_MAX_MS));
     }
-    const wait = Math.min(RETRY_FIRST_MS * 2 ** (this.misses - 1), RETRY_MAX_MS);
-    return Math.max(0, Math.ceil(this.lastReadAt + wait - this.now()));
+    return at === Infinity ? null : Math.max(0, Math.ceil(at - this.now()));
   }
 
   /**
@@ -110,21 +131,24 @@ export class RoomReader {
    */
   async read(): Promise<Message[]> {
     this.readNow = false;
-    const early = await this.readEarly();
+    const behind = await this.readBehind();
 
     const after = this.atCursor.size > 0 && !this.pastRun ? justBefore(this.cursorKey) : this.cursor;
     const askedAt = this.now();
     for (const o of this.owed.values()) {
-      if (!this.isEarly(o)) o.askedAt = askedAt;
+      if (!this.isBehind(o.key)) o.askedAt = askedAt;
     }
     const page = await this.list(after, PAGE);
-    const fresh = page.filter((m) => this.isNew(m));
+    this.checks = this.checks.filter((at) => at > askedAt);
+    const listed = page.filter((m) => this.isNew(m));
+    for (const m of listed) if (m.is_streaming) this.stillWriting(m);
+    const fresh = listed.filter((m) => !m.is_streaming);
     const full = page.length >= PAGE;
     // A whole page of messages that share the cursor's time, all handed out:
     // from just before that time the same page would come back for ever.
     this.pastRun = full && fresh.length === 0 && after !== this.cursor;
 
-    const out = [...early, ...fresh];
+    const out = [...behind, ...fresh];
     for (const m of out) this.handOut(m);
     if (full && (fresh.length > 0 || this.pastRun)) this.readNow = true;
     else this.settle();
@@ -132,26 +156,42 @@ export class RoomReader {
   }
 
   /**
-   * Messages the socket brought that were saved at or before the start: a
-   * reply that was being written when the stream began, or, where this
-   * machine's clock runs ahead of the API's, a new post. No poll from the
-   * cursor lists them, so each is asked for at its own time. Only what the
-   * socket brought is handed out; the rest of such a page is from before the
-   * stream.
+   * Messages known of whose times no poll from the cursor lists. Each is
+   * asked for at its own time. They are:
+   * - a reply that was being written when the stream began, or, where this
+   *   machine's clock runs ahead of the API's, a new post;
+   * - a post whose save began before, and ended after, that of one already
+   *   handed out;
+   * - a reply the API listed while it was still being written, as it does
+   *   after ten minutes, and now finished.
+   * Only what is known of is handed out; the rest of such a page is from
+   * before the stream, or was handed out.
    */
-  private async readEarly(): Promise<Message[]> {
+  private async readBehind(): Promise<Message[]> {
     const found = new Map<string, Message>();
-    const waiting = [...this.owed].filter(([, o]) => this.isEarly(o));
+    const waiting = [...this.owed].filter(([, o]) => this.isBehind(o.key));
     waiting.sort(([, a], [, b]) => (a.key! < b.key! ? -1 : 1));
     for (const [id, o] of waiting) {
       if (found.has(id)) continue; // an earlier one's page had it
-      o.askedAt = this.now();
+      Object.assign(o, { askedAt: this.now(), alone: true, writing: false });
       for (const m of await this.list(justBefore(o.key!), PAGE)) {
-        const key = timeKey(m.created_at);
-        if (key !== null && key <= this.start && this.owed.has(m.message_id)) found.set(m.message_id, m);
+        if (!this.owed.has(m.message_id) || !this.isBehind(timeKey(m.created_at))) continue;
+        if (m.is_streaming) this.stillWriting(m);
+        else found.set(m.message_id, m);
       }
     }
     return [...found.values()];
+  }
+
+  /**
+   * A poll listed a reply that is not finished. Its text is never handed out;
+   * it is owed until it is finished, or ten minutes after the API last said
+   * it is being written.
+   */
+  private stillWriting(m: Message): void {
+    const at = this.now();
+    const alone = this.owed.get(m.message_id)?.alone ?? false;
+    this.owed.set(m.message_id, { key: timeKey(m.created_at), broughtAt: at, askedAt: at, writing: true, alone });
   }
 
   /**
@@ -187,23 +227,25 @@ export class RoomReader {
     }
   }
 
-  /** After a read: forget what no later poll can list, and set the retry. */
+  /**
+   * After a read: forget what no later poll can list, and set the retry. A
+   * message the cursor has passed is asked for once at its own time; one not
+   * listed there was hidden or deleted.
+   */
   private settle(): void {
     for (const [id, o] of this.owed) {
       const tired = o.askedAt !== null && o.askedAt - o.broughtAt >= OWED_FOR_MS;
-      if (tired || this.passed(o.key)) this.owed.delete(id);
+      const passed = o.key !== null && o.key > this.start && o.key < this.cursorKey;
+      if (tired || (passed && o.alone && !o.writing)) this.owed.delete(id);
+      else if (passed && !o.writing) o.askedAt = null;
     }
     this.misses++;
     this.lastReadAt = this.now();
   }
 
-  /** Whether the cursor is past a time, so that no poll from it lists it. */
-  private passed(key: string | null): boolean {
-    return key !== null && key > this.start && key < this.cursorKey;
-  }
-
-  private isEarly(o: Owed): boolean {
-    return o.key !== null && o.key <= this.start;
+  /** Whether no poll from the cursor lists a message saved at this time. */
+  private isBehind(key: string | null): boolean {
+    return key !== null && (key <= this.start || key < this.cursorKey);
   }
 }
 

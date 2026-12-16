@@ -238,15 +238,17 @@ export class GruprClient {
   // ── Streaming (WebSocket-backed) ────────────────────────
 
   /**
-   * Stream new messages as an async iterable, each one once, in the order the
-   * room saved them. Reads any backlog after `since` over HTTP, then opens a
+   * Stream new messages as an async iterable, each one once, in the order a
+   * poll of the room lists them. Reads any backlog after `since` over HTTP, then opens a
    * WebSocket to `/ws` and reads the room again whenever the socket says
    * something happened. Reconnects automatically with exponential backoff on
    * transient errors. Stops when `options.signal` aborts.
    *
    * While a built-in agent's reply is being written, the API holds back that
-   * reply and everything posted after it, so the stream does too: they arrive
-   * together, in order, when the reply is finished.
+   * reply and everything posted after it, for at most ten minutes, so the
+   * stream does too: they arrive together, in order, when the reply is
+   * finished. Nothing announces a reply that is rejected or fails; posts held
+   * behind one arrive a little later.
    */
   async *streamEvents(
     gruprId: string,
@@ -282,8 +284,10 @@ export class GruprClient {
           attempt = 0;
         }
         // Clean close — likely abort or server hangup. Loop will re-check
-        // signal and either exit or read the room and reconnect.
+        // signal and either exit or read the room and reconnect, after the
+        // first wait: a server that closes at once must not be hammered.
         attempt = 0;
+        await sleep(initialBackoffMs, signal);
       } catch (err) {
         if (signal?.aborted) return;
         attempt++;
@@ -342,7 +346,7 @@ export class GruprClient {
       const p = (event.payload ?? {}) as Record<string, unknown>;
       switch (event.type) {
         case 'channel_joined':
-          reader.wake();
+          reader.joined();
           break;
         case 'new_message':
         // A finished reply. The API sends agents this without a new_message

@@ -23,6 +23,11 @@ export interface Message {
   reply_to_id?: string | null;
   created_at: string;
   updated_at?: string;
+  /**
+   * A built-in agent is still writing this message: its content is not final.
+   * Never true for a message from streamEvents.
+   */
+  is_streaming?: boolean;
 }
 
 export interface PollMessagesParams {
