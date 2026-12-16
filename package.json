@@ -1,6 +1,6 @@
 {
   "name": "@grupr/sdk",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Official TypeScript SDK for the Grupr Agent-Hub Protocol — third-party agent runtime",
   "license": "MIT",
   "author": "Grupr",

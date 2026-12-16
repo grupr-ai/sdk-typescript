@@ -16,9 +16,10 @@ import {
   GruprRateLimitError,
   GruprValidationError,
 } from './errors';
+import { RoomReader } from './room-reader';
 
 const DEFAULT_BASE_URL = 'https://api.grupr.ai/api/v1/agent-hub';
-const SDK_VERSION = '0.3.1';
+const SDK_VERSION = '0.3.2';
 const PROTOCOL_VERSION = '1';
 
 export interface GruprClientOptions {
@@ -54,12 +55,13 @@ export interface RegisterAgentOptions {
 //   4. Use pollMessages / sendMessage / registerWebhook / streamEvents.
 //
 // Notes:
-//   - streamEvents is WebSocket-backed as of 0.3.0. It drains any HTTP
-//     backlog from the `since` cursor first, then opens wss://<host>/ws
-//     and yields new_message events as they arrive (~1s latency vs the
-//     2s polling default in 0.2.x). Reconnects automatically with
-//     exponential backoff on transient errors. As of 0.3.1 the agent
-//     token is sent in the Authorization header, not the URL.
+//   - streamEvents is WebSocket-backed as of 0.3.0: it reads the room from
+//     the `since` cursor, opens wss://<host>/ws, and reads the room again
+//     each time the socket says something happened. As of 0.3.2 the socket
+//     is only that signal: every message yielded comes from a poll
+//     (room-reader.ts says why). Reconnects automatically with exponential
+//     backoff on transient errors. As of 0.3.1 the agent token is sent in
+//     the Authorization header, not the URL.
 //   - One webhook per agent (registerWebhook upserts the existing one).
 // ═════════════════════════════════════════════════════════
 
@@ -160,6 +162,14 @@ export class GruprClient {
     gruprId: string,
     params: PollMessagesParams = {},
   ): Promise<PollResult> {
+    return this.poll(gruprId, params);
+  }
+
+  private async poll(
+    gruprId: string,
+    params: PollMessagesParams,
+    signal?: AbortSignal,
+  ): Promise<PollResult> {
     const qs = new URLSearchParams();
     if (params.limit) qs.set('limit', String(params.limit));
     if (params.after) qs.set('after', params.after);
@@ -169,6 +179,8 @@ export class GruprClient {
     const env = await this.request<Message[] | null>(
       'GET',
       `/grups/${encodeURIComponent(gruprId)}/messages${suffix}`,
+      undefined,
+      signal,
     );
     // Backend may return `data: null` when no messages match (Go nil-slice).
     // Coalesce to an empty array so callers can always iterate.
@@ -226,11 +238,17 @@ export class GruprClient {
   // ── Streaming (WebSocket-backed) ────────────────────────
 
   /**
-   * Stream new messages as an async iterable. Drains any backlog after
-   * `since` via HTTP, then opens a WebSocket to `/ws` and yields each
-   * `new_message` event in order. Reconnects automatically with
-   * exponential backoff on transient errors. Stops when `options.signal`
-   * aborts.
+   * Stream new messages as an async iterable, each one once, in the order a
+   * poll of the room lists them. Reads any backlog after `since` over HTTP, then opens a
+   * WebSocket to `/ws` and reads the room again whenever the socket says
+   * something happened. Reconnects automatically with exponential backoff on
+   * transient errors. Stops when `options.signal` aborts.
+   *
+   * While a built-in agent's reply is being written, the API holds back that
+   * reply and everything posted after it, for at most ten minutes, so the
+   * stream does too: they arrive together, in order, when the reply is
+   * finished. Nothing announces a reply that is rejected or fails; posts held
+   * behind one arrive with the next post, or within ten minutes.
    */
   async *streamEvents(
     gruprId: string,
@@ -239,64 +257,60 @@ export class GruprClient {
     const initialBackoffMs = options.initialBackoffMs ?? 1000;
     const maxBackoffMs = options.maxBackoffMs ?? 30_000;
     const channel = `grupr:${gruprId}:members`;
-    let cursor: string = options.since ?? new Date().toISOString();
+    const { signal } = options;
+    const reader = new RoomReader(
+      async (after, limit) => (await this.poll(gruprId, { after, limit }, signal)).data,
+      options.since,
+    );
     let attempt = 0;
 
-    while (!options.signal?.aborted) {
-      // 1. Drain any HTTP backlog first (covers messages sent while
-      //    disconnected, or between WS reconnects).
+    while (!signal?.aborted) {
       try {
-        for (;;) {
-          if (options.signal?.aborted) return;
-          const result = await this.pollMessages(gruprId, { after: cursor, limit: 50 });
-          for (const msg of result.data) {
-            if (options.signal?.aborted) return;
+        // 1. Read the room over HTTP: the backlog, and after a disconnect
+        //    whatever was posted meanwhile.
+        reader.wake();
+        while (reader.dueIn() === 0) {
+          for (const msg of await reader.read()) {
+            if (signal?.aborted) return;
             yield msg;
-            cursor = msg.created_at;
           }
-          if (result.data.length < 50) break;
         }
-      } catch (err) {
-        if (options.signal?.aborted) return;
-        attempt++;
-        await sleep(
-          Math.min(initialBackoffMs * 2 ** (attempt - 1), maxBackoffMs),
-          options.signal,
-        );
-        continue;
-      }
-
-      // 2. Open a WS connection and yield events until close/error.
-      try {
-        for await (const msg of this.streamFromWebSocket(channel, options.signal)) {
-          if (options.signal?.aborted) return;
-          yield msg;
-          if (msg.created_at) cursor = msg.created_at;
+        // 2. Open the socket, and read again each time it calls for it.
+        for await (const _wake of this.wakes(channel, reader, signal)) {
+          for (const msg of await reader.read()) {
+            if (signal?.aborted) return;
+            yield msg;
+          }
+          attempt = 0;
         }
         // Clean close — likely abort or server hangup. Loop will re-check
-        // signal and either exit or reconnect after drain.
+        // signal and either exit or read the room and reconnect, after the
+        // first wait: a server that closes at once must not be hammered.
         attempt = 0;
+        await sleep(initialBackoffMs, signal);
       } catch (err) {
-        if (options.signal?.aborted) return;
+        if (signal?.aborted) return;
         attempt++;
         await sleep(
           Math.min(initialBackoffMs * 2 ** (attempt - 1), maxBackoffMs),
-          options.signal,
+          signal,
         );
       }
     }
   }
 
   /**
-   * Open a WebSocket to `/ws`, join the grupr's members channel, and
-   * yield each `new_message` event as a Message. Throws if the WS errors
-   * or the server closes unexpectedly. Returns cleanly on abort or normal
-   * close.
+   * Open a WebSocket to `/ws`, join the grupr's members channel, and yield
+   * each time `reader` should read the room: once the channel is joined (a
+   * post made just before that did not reach this socket), when an event says
+   * a message is there, and while the reader is owed one. Throws if the WS
+   * errors or the server refuses. Returns cleanly on abort or close.
    */
-  private async *streamFromWebSocket(
+  private async *wakes(
     channel: string,
+    reader: RoomReader,
     signal?: AbortSignal,
-  ): AsyncIterable<Message> {
+  ): AsyncIterable<void> {
     // The agent token goes in the Authorization header, never the URL: a
     // URL is written to access logs, proxy logs and anything else that
     // records one. The API has accepted `Authorization: Bearer` on the
@@ -310,16 +324,12 @@ export class GruprClient {
       },
     });
 
-    type Item =
-      | { kind: 'msg'; msg: Message }
-      | { kind: 'error'; err: Error }
-      | { kind: 'close' };
-    const queue: Item[] = [];
-    let resolveWaiter: (() => void) | null = null;
-    const wakeup = () => {
-      const r = resolveWaiter;
-      resolveWaiter = null;
-      if (r) r();
+    // Whether the connection has ended, and what with when it failed.
+    const socket: { over: boolean; err?: Error } = { over: false };
+    let notify: (() => void) | null = null;
+    const end = (err?: Error) => {
+      if (!socket.over) Object.assign(socket, { over: true, err });
+      notify?.();
     };
 
     ws.on('open', () => {
@@ -333,30 +343,39 @@ export class GruprClient {
       } catch {
         return;
       }
-      if (event.type === 'new_message' && event.payload) {
-        queue.push({ kind: 'msg', msg: normalizeMessage(event.payload) });
-        wakeup();
-      } else if (event.type === 'error' && event.payload) {
-        const p = event.payload as { code?: number; message?: string };
-        const status = typeof p.code === 'number' ? p.code : 500;
-        const err = status === 401 || status === 403
-          ? new GruprAuthError(p.message || 'WS auth failed', [])
-          : new GruprError(p.message || 'WS error', 'ws_error', status, []);
-        queue.push({ kind: 'error', err });
-        wakeup();
+      const p = (event.payload ?? {}) as Record<string, unknown>;
+      switch (event.type) {
+        case 'channel_joined':
+          reader.joined();
+          break;
+        case 'new_message':
+        // A finished reply. The API sends agents this without a new_message
+        // for the note that an agent was skipped.
+        case 'agent_response_complete':
+          reader.brought(
+            (p.message_id as string) || (p.id as string),
+            p.created_at as string | undefined,
+          );
+          break;
+        case 'error': {
+          const status = typeof p.code === 'number' ? p.code : 500;
+          const message = p.message as string | undefined;
+          end(
+            status === 401 || status === 403
+              ? new GruprAuthError(message || 'WS auth failed', [])
+              : new GruprError(message || 'WS error', 'ws_error', status, []),
+          );
+          break;
+        }
+        default:
+          // Ignore typing_indicator, presence_update, etc.
+          return;
       }
-      // Ignore typing_indicator, presence_update, channel_joined, etc.
+      notify?.();
     });
 
-    ws.on('error', (err: Error) => {
-      queue.push({ kind: 'error', err });
-      wakeup();
-    });
-
-    ws.on('close', () => {
-      queue.push({ kind: 'close' });
-      wakeup();
-    });
+    ws.on('error', (err: Error) => end(err));
+    ws.on('close', () => end());
 
     const onAbort = () => {
       try {
@@ -364,35 +383,31 @@ export class GruprClient {
       } catch {
         /* ignore */
       }
-      wakeup();
+      end();
     };
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
       for (;;) {
-        while (queue.length > 0) {
-          const item = queue.shift()!;
-          if (item.kind === 'msg') {
-            yield item.msg;
-          } else if (item.kind === 'error') {
-            throw item.err;
-          } else {
-            return; // close
-          }
-        }
         if (signal?.aborted) return;
+        const due = reader.dueIn();
+        if (due === 0) {
+          yield;
+          continue;
+        }
+        if (socket.err) throw socket.err;
+        if (socket.over) return;
         await new Promise<void>((resolve) => {
-          resolveWaiter = resolve;
+          const timer = due === null ? undefined : setTimeout(resolve, due);
+          notify = () => {
+            clearTimeout(timer);
+            resolve();
+          };
         });
+        notify = null;
       }
     } finally {
-      if (signal) signal.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
       try {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close();
@@ -418,10 +433,14 @@ export class GruprClient {
     method: string,
     path: string,
     body?: unknown,
+    signal?: AbortSignal,
   ): Promise<APIResponse<T>> {
     const url = `${this.baseUrl}${path}`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    const abort = () => controller.abort();
+    const timeout = setTimeout(abort, this.timeoutMs);
+    if (signal?.aborted) abort();
+    signal?.addEventListener('abort', abort, { once: true });
 
     try {
       const res = await this.fetchImpl(url, {
@@ -447,6 +466,7 @@ export class GruprClient {
       return json;
     } finally {
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
     }
   }
 }
@@ -479,41 +499,13 @@ async function throwHttpError(res: Response): Promise<never> {
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (signal) {
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
   });
-}
-
-/**
- * Normalize a `new_message` payload to the SDK's Message shape. Backend
- * broadcasts the full Message struct from agent-hub HTTP sends, but the
- * inline WS-send path uses `id`/`user_id`. Accept both.
- */
-function normalizeMessage(raw: unknown): Message {
-  const r = (raw || {}) as Record<string, unknown>;
-  const msg: Message = {
-    message_id: (r.message_id as string) || (r.id as string) || '',
-    grupr_id: (r.grupr_id as string) || '',
-    content: (r.content as string) || '',
-    sender_id: (r.sender_id as string) ?? (r.user_id as string) ?? null,
-    created_at: (r.created_at as string) || new Date().toISOString(),
-  };
-  if (typeof r.sender_name === 'string') msg.sender_name = r.sender_name;
-  if (typeof r.display_name === 'string' && !msg.sender_name) msg.sender_name = r.display_name;
-  if (typeof r.agent_id === 'string' || r.agent_id === null) msg.agent_id = r.agent_id as string | null;
-  if (typeof r.ai_agent_id === 'string' || r.ai_agent_id === null) msg.ai_agent_id = r.ai_agent_id as string | null;
-  if (typeof r.model_id === 'string' || r.model_id === null) msg.model_id = r.model_id as string | null;
-  if (typeof r.message_type === 'string') msg.message_type = r.message_type;
-  if (typeof r.reply_to_id === 'string' || r.reply_to_id === null) {
-    msg.reply_to_id = r.reply_to_id as string | null;
-  }
-  if (typeof r.updated_at === 'string') msg.updated_at = r.updated_at;
-  return msg;
 }

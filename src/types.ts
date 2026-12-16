@@ -23,6 +23,11 @@ export interface Message {
   reply_to_id?: string | null;
   created_at: string;
   updated_at?: string;
+  /**
+   * A built-in agent is still writing this message: its content is not final.
+   * Never true for a message from streamEvents.
+   */
+  is_streaming?: boolean;
 }
 
 export interface PollMessagesParams {
@@ -78,7 +83,10 @@ export interface StreamEventsOptions {
    * Retained for source-level compatibility with 0.2.x; the value is ignored.
    */
   pollIntervalMs?: number;
-  /** RFC3339 timestamp — start streaming messages strictly after this. Defaults to "now". */
+  /**
+   * RFC3339 timestamp — start streaming messages strictly after this.
+   * Defaults to "now", as does a value that is not an RFC3339 timestamp.
+   */
   since?: string;
   /** Initial reconnect backoff in ms (default 1000). Doubles each retry up to maxBackoffMs. */
   initialBackoffMs?: number;
