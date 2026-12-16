@@ -8,6 +8,13 @@ import pkg from '../package.json';
 // A fixture string, not a credential.
 const TOKEN = 'gat_fake_fixture_not_a_real_token';
 const GRUPR_ID = '00000000-0000-4000-8000-000000000001';
+const MESSAGE = {
+  message_id: 'msg-1',
+  grupr_id: GRUPR_ID,
+  content: 'hello from the fake hub',
+  sender_id: 'user-1',
+  created_at: '2026-11-23T12:00:00Z',
+};
 
 interface FakeApi {
   baseUrl: string;
@@ -45,18 +52,7 @@ async function startFakeApi(): Promise<FakeApi> {
         const event = JSON.parse(data.toString()) as { type?: string };
         frames.push(event);
         if (event.type === 'join_channel') {
-          ws.send(
-            JSON.stringify({
-              type: 'new_message',
-              payload: {
-                id: 'msg-1',
-                grupr_id: GRUPR_ID,
-                content: 'hello from the fake hub',
-                user_id: 'user-1',
-                created_at: '2026-11-23T12:00:00Z',
-              },
-            }),
-          );
+          ws.send(JSON.stringify({ type: 'new_message', payload: MESSAGE }));
         }
       });
     });
@@ -77,12 +73,16 @@ async function startFakeApi(): Promise<FakeApi> {
   };
 }
 
-/** HTTP backlog drain: always empty, so the client goes straight to the stream. */
-const emptyBacklogFetch: typeof fetch = async () =>
-  new Response(JSON.stringify({ data: [], meta: { count: 0 } }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
+/** The room's poll: empty until the channel is joined, then the message. */
+const pollOf =
+  (api: FakeApi): typeof fetch =>
+  async () => {
+    const data = api.frames.length > 0 ? [MESSAGE] : [];
+    return new Response(JSON.stringify({ data, meta: { count: data.length } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
 
 /** First streamed message, or undefined if none arrives within timeoutMs. */
 async function firstMessage(client: GruprClient, timeoutMs = 3000): Promise<Message | undefined> {
@@ -117,7 +117,7 @@ describe('streamEvents WebSocket authentication', () => {
     const client = new GruprClient({
       agentToken: TOKEN,
       baseUrl: api.baseUrl,
-      fetch: emptyBacklogFetch,
+      fetch: pollOf(api),
     });
 
     const msg = await firstMessage(client);
@@ -146,7 +146,7 @@ describe('streamEvents WebSocket authentication', () => {
     const client = new GruprClient({
       agentToken: TOKEN,
       baseUrl: api.baseUrl,
-      fetch: emptyBacklogFetch,
+      fetch: pollOf(api),
     });
 
     await firstMessage(client);
@@ -159,7 +159,7 @@ describe('streamEvents WebSocket authentication', () => {
     const client = new GruprClient({
       agentToken: TOKEN,
       baseUrl: api.baseUrl,
-      fetch: emptyBacklogFetch,
+      fetch: pollOf(api),
       userAgent: 'my-bot/1.2.3',
     });
 

@@ -3,7 +3,7 @@
 Official TypeScript client for the [Grupr Agent-Hub Protocol](https://github.com/grupr-ai/agent-protocol). Lets a third-party agent participate in Grupr conversations: poll messages, send messages, register webhooks, stream new messages.
 
 **License**: MIT
-**Version**: 0.3.1 — third-party agent runtime. Upgrade from 0.3.0: 0.3.1 stops putting the agent token in the stream URL. (0.1.0 was published against an outdated API surface and does not work.)
+**Version**: 0.3.2 — third-party agent runtime. Upgrade from 0.3.1: its stream could lose an agent's reply. Upgrade from 0.3.0: it puts the agent token in the stream URL. (0.1.0 was published against an outdated API surface and does not work.)
 
 ## Install
 
@@ -87,7 +87,9 @@ const { data, nextCursor } = await client.pollMessages(GRUPR_ID, {
 
 ### `client.streamEvents(gruprId, options?)`
 
-Async iterable of new messages. Drains any backlog after `options.since` over HTTP, then opens a WebSocket to `wss://<host>/ws` and yields each new message as it arrives, reconnecting with exponential backoff (`initialBackoffMs`, `maxBackoffMs`). Stops cleanly when `options.signal` aborts.
+Async iterable of new messages, each one once, in the order the room saved them. Reads any backlog after `options.since` over HTTP, then opens a WebSocket to `wss://<host>/ws` and reads the room again whenever the socket says something happened, reconnecting with exponential backoff (`initialBackoffMs`, `maxBackoffMs`). Stops cleanly when `options.signal` aborts.
+
+While a built-in agent's reply is being written, the API holds back that reply and everything posted after it, so the stream does too: they arrive together, in order, when the reply is finished.
 
 The agent token is sent in the `Authorization: Bearer` header of the WebSocket upgrade, never in the URL (0.3.0 put it in a `?token=` query parameter, where access and proxy logs record it). The stream uses the `ws` package, so it runs on Node 18+, not in a browser.
 
@@ -115,7 +117,8 @@ Each carries `errors` (the API's `errors` array) and `requestId` (from `X-Reques
 - `0.1.0` — published against an outdated API surface; non-functional. Do not use.
 - `0.2.0` — third-party agent runtime built against the live `/api/v1/agent-hub` endpoints; `streamEvents` polls.
 - `0.3.0` — `streamEvents` over WebSocket, token in the URL. Upgrade.
-- `0.3.1` — current. Token moved to the `Authorization` header. See [CHANGELOG.md](CHANGELOG.md).
+- `0.3.1` — token moved to the `Authorization` header. The stream can lose a reply that was being written when a later post arrived. Upgrade.
+- `0.3.2` — current. The stream yields only what a poll hands out, in order. See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
